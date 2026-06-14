@@ -1,0 +1,322 @@
+// =====================================================================
+// SCHEMA - Sistema de Cadeia de Custodia do Caixa
+//
+// Conceitos principais:
+//  - TurnoDefinicao: o "molde" do turno (Turno 1, Turno 2, Turno 3)
+//  - SessaoCaixa: a "posse" do caixa por um turno especifico em uma data
+//                  (eh aqui que mora a responsabilidade financeira)
+//  - MovimentacaoCaixa: cada lancamento (sangria, reposicao, troco...)
+//                  feito por um operador especifico durante a sessao
+//  - TransferenciaCaixa: o processo de entrega/recebimento entre duas
+//                  SessaoCaixa (3 assinaturas: entrega, recebimento, supervisor)
+//  - Ocorrencia: divergencia encontrada na conferencia, sempre atribuida
+//                  ao turno ANTERIOR (que estava de posse do caixa)
+//  - PresencaOperador: quem estava ativo no caixa durante a sessao
+//                  (usado para apontar candidatos a "nao registrou corretamente")
+//  - ApontamentoIndividual: trilha de auditoria operacional por pessoa,
+//                  independente de quem paga a diferenca
+// =====================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum PapelUsuario {
+  OPERADOR
+  LIDER
+  SUPERVISOR
+}
+
+enum StatusSessaoCaixa {
+  ATIVA                   // turno em curso, posse do caixa
+  AGUARDANDO_CONFERENCIA  // turno encerrou, aguardando proximo turno conferir
+  ENCERRADA               // transferencia concluida, sessao arquivada
+}
+
+enum TipoMovimentacao {
+  VENDA
+  SANGRIA
+  REPOSICAO
+  TROCO
+  AJUSTE
+}
+
+enum StatusRegistroMovimentacao {
+  NA_HORA
+  ATRASADO
+}
+
+enum StatusTransferencia {
+  AGUARDANDO_CONFERENCIA   // lider de entrega assinou, falta recebimento
+  AGUARDANDO_VALIDACAO     // lider de recebimento assinou, falta supervisor
+  CONCLUIDA                // supervisor assinou, transferencia fechada
+}
+
+enum StatusOcorrencia {
+  PENDENTE_DE_JUSTIFICATIVA
+  APROVADA_NOVO_SALDO_BASE
+  APROVADA_REPOSICAO_SUPERVISOR
+}
+
+enum TipoApontamento {
+  REGISTRO_ATRASADO              // operador registrou, mas fora do prazo
+  MOVIMENTACAO_NAO_REGISTRADA    // existe diferenca sem lancamento que explique
+}
+
+// ---------------------------------------------------------------------
+// Usuarios (operadores, lideres de turno e supervisores)
+// ---------------------------------------------------------------------
+model Usuario {
+  id        String       @id @default(uuid())
+  nome      String
+  login     String       @unique
+  papel     PapelUsuario
+  ativo     Boolean      @default(true)
+  createdAt DateTime     @default(now())
+
+  // Sessoes onde atuou como lider de abertura / encerramento
+  sessoesComoLiderAbertura     SessaoCaixa[] @relation("LiderAbertura")
+  sessoesComoLiderEncerramento SessaoCaixa[] @relation("LiderEncerramento")
+
+  // Sessoes onde atuou como supervisor de abertura
+  sessoesComoSupervisorAbertura SessaoCaixa[] @relation("SupervisorAbertura")
+
+  // Transferencias
+  transferenciasComoLiderEntrega    TransferenciaCaixa[] @relation("LiderEntrega")
+  transferenciasComoLiderRecebimento TransferenciaCaixa[] @relation("LiderRecebimento")
+  transferenciasComoSupervisor      TransferenciaCaixa[] @relation("SupervisorTransferencia")
+
+  // Ocorrencias resolvidas
+  ocorrenciasAprovadas Ocorrencia[] @relation("SupervisorOcorrencia")
+
+  // Movimentacoes lancadas por este usuario
+  movimentacoes MovimentacaoCaixa[]
+
+  // Presencas em sessoes de caixa
+  presencas PresencaOperador[]
+
+  // Apontamentos individuais (trilha de auditoria operacional)
+  apontamentos ApontamentoIndividual[]
+}
+
+// ---------------------------------------------------------------------
+// Definicao dos turnos (molde fixo, ex: Turno 1 / 07:00-15:00)
+// ---------------------------------------------------------------------
+model TurnoDefinicao {
+  id         String  @id @default(uuid())
+  nome       String  // "Turno 1", "Turno 2", "Turno 3"
+  horaInicio String  // "07:00"
+  horaFim    String  // "15:00"
+  ordem      Int     @unique // 1, 2, 3 -> define o ciclo de rotacao
+
+  sessoes SessaoCaixa[]
+}
+
+// ---------------------------------------------------------------------
+// SessaoCaixa = "posse" do caixa por um turno em uma data especifica.
+// E o nucleo da responsabilidade FINANCEIRA.
+// ---------------------------------------------------------------------
+model SessaoCaixa {
+  id               String            @id @default(uuid())
+  turnoDefinicaoId String
+  turnoDefinicao   TurnoDefinicao    @relation(fields: [turnoDefinicaoId], references: [id])
+  data             DateTime          // data de referencia do turno
+
+  // Abertura (recebimento do caixa pelo turno)
+  valorContadoAbertura Decimal @db.Decimal(12, 2)
+  liderAberturaId      String
+  liderAbertura        Usuario @relation("LiderAbertura", fields: [liderAberturaId], references: [id])
+  supervisorAberturaId String
+  supervisorAbertura   Usuario @relation("SupervisorAbertura", fields: [supervisorAberturaId], references: [id])
+  abertaEm             DateTime @default(now())
+
+  status StatusSessaoCaixa @default(ATIVA)
+
+  // Encerramento (entrega do caixa pelo turno)
+  valorContadoEncerramento Decimal?  @db.Decimal(12, 2)
+  liderEncerramentoId      String?
+  liderEncerramento        Usuario?  @relation("LiderEncerramento", fields: [liderEncerramentoId], references: [id])
+  encerradaEm              DateTime?
+
+  movimentacoes MovimentacaoCaixa[]
+  presencas     PresencaOperador[]
+  apontamentos  ApontamentoIndividual[]
+
+  // Transferencia em que esta sessao eh a ORIGEM (quem entrega)
+  transferenciaComoOrigem TransferenciaCaixa? @relation("SessaoOrigem")
+
+  // Transferencia em que esta sessao eh o DESTINO (quem recebe / abre)
+  transferenciaComoDestino TransferenciaCaixa? @relation("SessaoDestino")
+
+  // Ocorrencias em que ESTE turno foi o responsavel financeiro
+  ocorrenciasComoResponsavel Ocorrencia[] @relation("TurnoResponsavel")
+
+  createdAt DateTime @default(now())
+
+  @@index([turnoDefinicaoId, data])
+}
+
+// ---------------------------------------------------------------------
+// Movimentacoes financeiras dentro de uma sessao (sangria, reposicao...)
+// O campo `valor` eh SIGNED: positivo aumenta o saldo esperado do caixa,
+// negativo diminui (ex: SANGRIA = -50.00, REPOSICAO = +100.00).
+// ---------------------------------------------------------------------
+model MovimentacaoCaixa {
+  id            String           @id @default(uuid())
+  sessaoCaixaId String
+  sessaoCaixa   SessaoCaixa      @relation(fields: [sessaoCaixaId], references: [id])
+
+  tipo  TipoMovimentacao
+  valor Decimal @db.Decimal(12, 2) // signed
+
+  operadorId String
+  operador   Usuario @relation(fields: [operadorId], references: [id])
+
+  horarioEvento   DateTime // quando o evento fisico ocorreu (informado pelo operador)
+  horarioRegistro DateTime @default(now()) // quando foi de fato lancado no sistema
+
+  statusRegistro StatusRegistroMovimentacao
+
+  observacao String?
+
+  apontamentos ApontamentoIndividual[]
+
+  createdAt DateTime @default(now())
+
+  @@index([sessaoCaixaId])
+}
+
+// ---------------------------------------------------------------------
+// Presenca de operadores numa sessao (quem estava "logado"/ativo no
+// caixa). Usado para estreitar o universo de suspeitos quando uma
+// divergencia nao tem movimentacao que a explique.
+// ---------------------------------------------------------------------
+model PresencaOperador {
+  id            String      @id @default(uuid())
+  sessaoCaixaId String
+  sessaoCaixa   SessaoCaixa @relation(fields: [sessaoCaixaId], references: [id])
+
+  operadorId String
+  operador   Usuario @relation(fields: [operadorId], references: [id])
+
+  entrada DateTime @default(now())
+  saida   DateTime?
+
+  @@index([sessaoCaixaId])
+}
+
+// ---------------------------------------------------------------------
+// TransferenciaCaixa = o "elo" da corrente de custodia entre duas
+// SessaoCaixa. So existem 3 assinaturas possiveis:
+//   - liderEntrega   (turno que esta saindo)
+//   - liderRecebimento (turno que esta entrando)
+//   - supervisor     (validacao final)
+// ---------------------------------------------------------------------
+model TransferenciaCaixa {
+  id String @id @default(uuid())
+
+  sessaoOrigemId String      @unique
+  sessaoOrigem   SessaoCaixa @relation("SessaoOrigem", fields: [sessaoOrigemId], references: [id])
+
+  sessaoDestinoId String?     @unique
+  sessaoDestino   SessaoCaixa? @relation("SessaoDestino", fields: [sessaoDestinoId], references: [id])
+
+  // Calculado automaticamente = valorContadoAbertura(origem) + soma das movimentacoes(origem)
+  valorEsperado Decimal @db.Decimal(12, 2)
+
+  // Contagem feita pelo turno que entrega, no encerramento
+  valorContadoEntrega Decimal @db.Decimal(12, 2)
+
+  // Contagem feita pelo turno que recebe, na conferencia
+  valorContadoRecebimento Decimal? @db.Decimal(12, 2)
+
+  // diferenca = valorContadoRecebimento - valorEsperado
+  diferenca Decimal? @db.Decimal(12, 2)
+
+  liderEntregaId String
+  liderEntrega   Usuario @relation("LiderEntrega", fields: [liderEntregaId], references: [id])
+  entregueEm     DateTime @default(now())
+
+  liderRecebimentoId String?
+  liderRecebimento   Usuario? @relation("LiderRecebimento", fields: [liderRecebimentoId], references: [id])
+  recebidoEm         DateTime?
+
+  supervisorId String?
+  supervisor   Usuario? @relation("SupervisorTransferencia", fields: [supervisorId], references: [id])
+  validadoEm   DateTime?
+
+  status StatusTransferencia @default(AGUARDANDO_CONFERENCIA)
+
+  ocorrencia Ocorrencia?
+
+  createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------
+// Ocorrencia = divergencia formal, sempre atribuida ao turno ANTERIOR
+// (sessaoOrigem da transferencia), conforme a "regra de ouro":
+// o turno seguinte nao herda divergencias.
+// ---------------------------------------------------------------------
+model Ocorrencia {
+  id String @id @default(uuid())
+
+  transferenciaId String             @unique
+  transferencia   TransferenciaCaixa @relation(fields: [transferenciaId], references: [id])
+
+  diferenca Decimal @db.Decimal(12, 2)
+
+  turnoResponsavelId String
+  turnoResponsavel   SessaoCaixa @relation("TurnoResponsavel", fields: [turnoResponsavelId], references: [id])
+
+  status        StatusOcorrencia @default(PENDENTE_DE_JUSTIFICATIVA)
+  justificativa String?
+
+  // Decisao do supervisor sobre como tratar a diferenca
+  // NOVO_SALDO_BASE: o proximo turno assume o valor contado (menor saldo)
+  // REPOSICAO_SUPERVISOR: supervisor repoe a diferenca, proximo turno abre no valor esperado
+  decisao String?
+
+  supervisorAprovacaoId String?
+  supervisorAprovacao   Usuario? @relation("SupervisorOcorrencia", fields: [supervisorAprovacaoId], references: [id])
+
+  createdAt   DateTime  @default(now())
+  resolvidoEm DateTime?
+
+  @@index([turnoResponsavelId])
+}
+
+// ---------------------------------------------------------------------
+// ApontamentoIndividual = trilha de auditoria OPERACIONAL por pessoa.
+// Nao define quem paga a diferenca (isso eh sempre do turno), mas
+// aponta quem deixou de registrar corretamente.
+// ---------------------------------------------------------------------
+model ApontamentoIndividual {
+  id String @id @default(uuid())
+
+  operadorId String
+  operador   Usuario @relation(fields: [operadorId], references: [id])
+
+  sessaoCaixaId String
+  sessaoCaixa   SessaoCaixa @relation(fields: [sessaoCaixaId], references: [id])
+
+  movimentacaoId String?
+  movimentacao   MovimentacaoCaixa? @relation(fields: [movimentacaoId], references: [id])
+
+  tipo      TipoApontamento
+  descricao String
+
+  // Para MOVIMENTACAO_NAO_REGISTRADA, o operador entra como "candidato"
+  // (estava presente na sessao no momento da divergencia), nao como
+  // culpado confirmado.
+  candidato Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  @@index([operadorId])
+  @@index([sessaoCaixaId])
+}
